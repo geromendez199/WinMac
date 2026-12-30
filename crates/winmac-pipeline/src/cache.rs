@@ -1,9 +1,13 @@
-use std::fs::File;
+use std::collections::HashSet;
+use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
+use fs2::FileExt;
 
 use crate::Converter;
 
@@ -40,7 +44,30 @@ pub fn take_last_entry() -> Option<PathBuf> {
 #[derive(Debug, Clone)]
 pub struct Cache {
     root: PathBuf,
+    /// Shared for the cache's lifetime. Offline pruning takes the matching
+    /// exclusive lock before walking or deleting entries.
+    _lease: Arc<File>,
 }
+
+/// Result of an offline shader-cache prune.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PruneReport {
+    pub examined: u64,
+    pub removed: u64,
+    pub bytes_removed: u64,
+    pub bytes_remaining: u64,
+    pub protected: u64,
+}
+
+#[derive(Debug, Clone)]
+struct Entry {
+    path: PathBuf,
+    relative: String,
+    bytes: u64,
+    last_use: SystemTime,
+}
+
+const LOCK_FILE: &str = ".winmac-pipeline-cache.lock";
 
 impl Cache {
     /// Opens (creating) a cache at `root`. Refuses locations inside the repo.
@@ -48,7 +75,57 @@ impl Cache {
         let root = root.into();
         winmac_core::ensure_outside_repo(&root)?;
         std::fs::create_dir_all(&root).with_context(|| format!("creating {}", root.display()))?;
-        Ok(Cache { root })
+        // Cache roots are versioned children of a collection directory. The
+        // parent lock keeps an offline prune from racing any live worker or
+        // Metal archive reader that owns this Cache.
+        let lease = open_lock(root.parent().unwrap_or(&root))?;
+        FileExt::lock_shared(&lease)
+            .with_context(|| format!("locking cache lease in {}", root.display()))?;
+        Ok(Cache {
+            root,
+            _lease: Arc::new(lease),
+        })
+    }
+
+    /// Prunes a collection of versioned caches outside shader lookup and
+    /// conversion. Pass `None` or zero to disable pruning without touching
+    /// the filesystem. `protected` entries are slash-separated paths
+    /// relative to `collection`, for example
+    /// `0123456789abcdef/ab/<remaining key bytes>`.
+    ///
+    /// The exclusive lock fails while a live [`Cache`] holds the collection
+    /// lease. Entry age uses filesystem access time (maxed with modification
+    /// time so new entries stay young); filesystems that do not update access
+    /// time therefore provide oldest-created-first behavior.
+    pub fn prune_collection(
+        collection: impl AsRef<Path>,
+        max_bytes: Option<u64>,
+        protected: &[String],
+    ) -> Result<PruneReport> {
+        let Some(max_bytes) = max_bytes.filter(|&bytes| bytes > 0) else {
+            return Ok(PruneReport::default());
+        };
+        let collection = collection.as_ref();
+        if !collection.is_dir() {
+            return Ok(PruneReport::default());
+        }
+        let protected = protected
+            .iter()
+            .map(|entry| {
+                validate_relative_entry(entry)
+                    .with_context(|| format!("invalid protected cache entry {entry:?}"))?;
+                Ok(entry.clone())
+            })
+            .collect::<Result<HashSet<_>>>()?;
+        let lock = open_lock(collection)?;
+        FileExt::try_lock_exclusive(&lock).with_context(|| {
+            format!(
+                "cache in {} is in use; stop WinMac and retry pruning",
+                collection.display()
+            )
+        })?;
+        let entries = collect_entries(collection)?;
+        prune_entries(entries, max_bytes, &protected)
     }
 
     fn path_for(&self, key: &CacheKey) -> PathBuf {
@@ -102,6 +179,110 @@ impl Cache {
         LAST.set(Some(path.clone()));
         Ok(path)
     }
+}
+
+fn open_lock(dir: &Path) -> Result<File> {
+    std::fs::create_dir_all(dir)
+        .with_context(|| format!("creating cache lock folder {}", dir.display()))?;
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join(LOCK_FILE))
+        .with_context(|| format!("opening cache lock in {}", dir.display()))
+}
+
+fn valid_hex_part(value: &str, len: usize) -> bool {
+    value.len() == len && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn validate_relative_entry(value: &str) -> Result<()> {
+    let parts: Vec<_> = value.split('/').collect();
+    anyhow::ensure!(
+        parts.len() == 3
+            && valid_hex_part(parts[0], 16)
+            && valid_hex_part(parts[1], 2)
+            && valid_hex_part(parts[2], 62),
+        "expected <16-hex translator>/<2-hex shard>/<62-hex entry>"
+    );
+    Ok(())
+}
+
+fn collect_entries(collection: &Path) -> Result<Vec<Entry>> {
+    let mut entries = Vec::new();
+    for build in std::fs::read_dir(collection)
+        .with_context(|| format!("reading {}", collection.display()))?
+    {
+        let build = build?;
+        let build_name = build.file_name();
+        let build_name = build_name.to_string_lossy();
+        if !valid_hex_part(&build_name, 16) || !build.file_type()?.is_dir() {
+            continue;
+        }
+        for shard in std::fs::read_dir(build.path())? {
+            let shard = shard?;
+            let shard_name = shard.file_name();
+            let shard_name = shard_name.to_string_lossy();
+            if !valid_hex_part(&shard_name, 2) || !shard.file_type()?.is_dir() {
+                continue;
+            }
+            for item in std::fs::read_dir(shard.path())? {
+                let item = item?;
+                let name = item.file_name();
+                let name = name.to_string_lossy();
+                if !valid_hex_part(&name, 62) || !item.file_type()?.is_file() {
+                    continue;
+                }
+                let metadata = item.metadata()?;
+                let modified = metadata.modified().unwrap_or(UNIX_EPOCH);
+                let accessed = metadata.accessed().unwrap_or(UNIX_EPOCH);
+                entries.push(Entry {
+                    path: item.path(),
+                    relative: format!("{build_name}/{shard_name}/{name}"),
+                    bytes: metadata.len(),
+                    last_use: accessed.max(modified),
+                });
+            }
+        }
+    }
+    Ok(entries)
+}
+
+fn prune_entries(
+    mut entries: Vec<Entry>,
+    max_bytes: u64,
+    protected: &HashSet<String>,
+) -> Result<PruneReport> {
+    let bytes_remaining = entries
+        .iter()
+        .fold(0u64, |total, entry| total.saturating_add(entry.bytes));
+    let examined = entries.len() as u64;
+    let protected_count = entries
+        .iter()
+        .filter(|entry| protected.contains(&entry.relative))
+        .count() as u64;
+    entries.sort_by_key(|entry| entry.last_use);
+    let mut report = PruneReport {
+        examined,
+        bytes_remaining,
+        protected: protected_count,
+        ..PruneReport::default()
+    };
+    for entry in entries {
+        if report.bytes_remaining <= max_bytes {
+            break;
+        }
+        if protected.contains(&entry.relative) {
+            continue;
+        }
+        std::fs::remove_file(&entry.path)
+            .with_context(|| format!("removing cache entry {}", entry.path.display()))?;
+        report.removed += 1;
+        report.bytes_removed += entry.bytes;
+        report.bytes_remaining = report.bytes_remaining.saturating_sub(entry.bytes);
+    }
+    Ok(report)
 }
 
 /// Whether `path` holds an entry. On Windows the file is opened instead of
@@ -195,6 +376,19 @@ mod tests {
                     .starts_with(".tmp-")
             })
             .count()
+    }
+
+    fn entry(root: &Path, name: &str, bytes: usize, age: u64) -> Entry {
+        let relative = format!("0123456789abcdef/{}/{}", &name[..2], &name[2..]);
+        let path = root.join(&relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, vec![b'x'; bytes]).unwrap();
+        Entry {
+            path,
+            relative,
+            bytes: bytes as u64,
+            last_use: UNIX_EPOCH + std::time::Duration::from_secs(age),
+        }
     }
 
     #[test]
@@ -487,5 +681,103 @@ mod tests {
     fn refuses_cache_inside_repo() {
         let inside = Path::new(env!("CARGO_MANIFEST_DIR")).join("cache");
         assert!(Cache::open(inside).is_err());
+    }
+
+    #[test]
+    fn prune_keeps_entries_when_under_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let entries = vec![
+            entry(dir.path(), &format!("{:064x}", 1), 4, 1),
+            entry(dir.path(), &format!("{:064x}", 2), 5, 2),
+        ];
+        let report = prune_entries(entries, 9, &HashSet::new()).unwrap();
+        assert_eq!(report.removed, 0);
+        assert_eq!(report.bytes_remaining, 9);
+    }
+
+    #[test]
+    fn prune_removes_oldest_entries_until_the_limit_is_met() {
+        let dir = tempfile::tempdir().unwrap();
+        let oldest = entry(dir.path(), &format!("{:064x}", 1), 4, 1);
+        let middle = entry(dir.path(), &format!("{:064x}", 2), 4, 2);
+        let newest = entry(dir.path(), &format!("{:064x}", 3), 4, 3);
+        let report =
+            prune_entries(vec![oldest, middle, newest.clone()], 5, &HashSet::new()).unwrap();
+        assert_eq!(report.removed, 2);
+        assert_eq!(report.bytes_removed, 8);
+        assert_eq!(report.bytes_remaining, 4);
+        assert!(!newest.path.with_file_name(format!("{:062x}", 1)).exists());
+        assert!(newest.path.exists());
+    }
+
+    #[test]
+    fn prune_skips_protected_entries_even_when_the_limit_cannot_be_met() {
+        let dir = tempfile::tempdir().unwrap();
+        let protected = entry(dir.path(), &format!("{:064x}", 1), 4, 1);
+        let ordinary = entry(dir.path(), &format!("{:064x}", 2), 4, 2);
+        let keep = protected.relative.clone();
+        let report =
+            prune_entries(vec![protected, ordinary.clone()], 1, &HashSet::from([keep])).unwrap();
+        assert_eq!(report.removed, 1);
+        assert_eq!(report.protected, 1);
+        assert_eq!(report.bytes_remaining, 4);
+        assert!(!ordinary.path.exists());
+    }
+
+    #[test]
+    fn collection_prune_respects_protected_entry_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let collection = dir.path().join("shaders");
+        let protected = entry(&collection, &format!("{:064x}", 1), 4, 1);
+        let ordinary = entry(&collection, &format!("{:064x}", 2), 4, 2);
+        let report = Cache::prune_collection(
+            &collection,
+            Some(4),
+            std::slice::from_ref(&protected.relative),
+        )
+        .unwrap();
+        assert_eq!(report.examined, 2);
+        assert_eq!(report.removed, 1);
+        assert_eq!(report.bytes_remaining, 4);
+        assert_eq!(report.protected, 1);
+        assert!(protected.path.exists());
+        assert!(!ordinary.path.exists());
+    }
+
+    #[test]
+    fn disabled_pruning_is_a_no_op() {
+        let dir = tempfile::tempdir().unwrap();
+        let collection = dir.path().join("shaders");
+        let entry_path = collection.join("0123456789abcdef/aa").join("b".repeat(62));
+        std::fs::create_dir_all(entry_path.parent().unwrap()).unwrap();
+        std::fs::write(&entry_path, b"still here").unwrap();
+        assert_eq!(
+            Cache::prune_collection(&collection, None, &[]).unwrap(),
+            PruneReport::default()
+        );
+        assert_eq!(
+            Cache::prune_collection(&collection, Some(0), &[]).unwrap(),
+            PruneReport::default()
+        );
+        assert_eq!(std::fs::read(entry_path).unwrap(), b"still here");
+    }
+
+    #[test]
+    fn prune_refuses_while_a_cache_handle_is_live() {
+        let dir = tempfile::tempdir().unwrap();
+        let collection = dir.path().join("shaders");
+        let cache = Cache::open(collection.join("0123456789abcdef")).unwrap();
+        let error = Cache::prune_collection(&collection, Some(1), &[]).unwrap_err();
+        assert!(format!("{error:#}").contains("is in use"));
+        drop(cache);
+        Cache::prune_collection(&collection, Some(1), &[]).unwrap();
+    }
+
+    #[test]
+    fn protected_paths_must_name_a_real_cache_key_shape() {
+        let dir = tempfile::tempdir().unwrap();
+        let collection = dir.path().join("shaders");
+        std::fs::create_dir_all(&collection).unwrap();
+        assert!(Cache::prune_collection(&collection, Some(1), &["../outside".into()]).is_err());
     }
 }

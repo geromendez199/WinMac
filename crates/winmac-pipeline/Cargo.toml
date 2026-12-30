@@ -12,6 +12,7 @@ winmac-core.workspace = true
 anyhow.workspace = true
 blake3.workspace = true
 tracing.workspace = true
+fs2.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
