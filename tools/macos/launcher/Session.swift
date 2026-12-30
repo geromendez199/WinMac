@@ -41,6 +41,8 @@ final class Session: ObservableObject {
     private var timer: Timer?
     private var pendingPrewarmMode: String?
     private var pendingAirBenchmark = false
+    @Published private(set) var airBenchmarkRunning = false
+    private var airBenchmarkStopped = false
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -258,10 +260,13 @@ final class Session: ObservableObject {
 
     func start(prepareRecent: Bool = false, prewarmMode: String? = nil) {
         guard !running else { return }
+        cancelPreflightWarning()
         if let issue = settings.problem(root: root) { error = issue; return }
         if needsSetup { error = "Missing components. See Setup for what is left to do."; return }
         if !preflight(acceptLowSpace: false) {
-            pendingPrewarmMode = prewarmMode
+            if preflightWarning != nil {
+                pendingPrewarmMode = prewarmMode ?? (prepareRecent ? "recent" : nil)
+            }
             return
         }
         run(settings.process(root: root, prepareRecent: prepareRecent, prewarmMode: prewarmMode), setup: false)
@@ -334,18 +339,17 @@ final class Session: ObservableObject {
     }
 
     func continueAfterSpaceWarning() {
-        preflightWarning = nil
+        let air = pendingAirBenchmark
+        let mode = pendingPrewarmMode
+        cancelPreflightWarning()
         guard !running else { return }
         if let issue = settings.problem(root: root) { error = issue; return }
         if needsSetup { error = "Missing components. See Setup for what is left to do."; return }
-        if pendingAirBenchmark {
-            pendingAirBenchmark = false
+        if air {
             runAirBenchmark(acceptLowSpace: true)
             return
         }
         if preflight(acceptLowSpace: true) {
-            let mode = pendingPrewarmMode
-            pendingPrewarmMode = nil
             run(settings.process(root: root, prewarmMode: mode), setup: false)
         }
     }
@@ -361,12 +365,14 @@ final class Session: ObservableObject {
     func pruneCache() {
         guard !running else { return }
         let p = actionProcess(["tools/macos/winmac.sh", "cache-prune", "--max-gib", "8"])
+        p.environment?["WINMAC_CACHE_LOCK"] = "1"
         p.environment?["WINMAC_PREWARM"] = "0"
         run(p, setup: false)
     }
 
     func runAirBenchmark(acceptLowSpace: Bool = false) {
         guard !running else { return }
+        cancelPreflightWarning()
         guard Settings.suggestedSet(chip: MacHardware.chipName, model: MacHardware.model,
                                     ramGB: MacHardware.ramGB) == "air-m5-16gb" else {
             error = "The Air M5 comparison must run on a real 16 GB MacBook Air with M5."
@@ -374,11 +380,19 @@ final class Session: ObservableObject {
         }
         guard !settings.exe.isEmpty else { error = "Choose the game's .exe before starting the Air M5 benchmark."; return }
         if !preflight(acceptLowSpace: acceptLowSpace) {
-            pendingAirBenchmark = true
+            pendingAirBenchmark = preflightWarning != nil
             return
         }
         let p = actionProcess(["tools/macos/bench-air-m5.sh", settings.exe, "930"])
+        airBenchmarkStopped = false
         run(p, setup: false)
+        airBenchmarkRunning = running
+    }
+
+    func stopAirBenchmark() {
+        guard airBenchmarkRunning, let task, task.isRunning else { return }
+        airBenchmarkStopped = true
+        task.terminate()
     }
 
     func openUsefulFolder(_ folder: String) {
@@ -435,6 +449,7 @@ final class Session: ObservableObject {
     }
 
     private func run(_ p: Process, setup: Bool) {
+        cancelPreflightWarning()
         cleanUp()
         do {
             temporary = !setup && !settings.keepLog
@@ -457,6 +472,13 @@ final class Session: ObservableObject {
                     self.readF10()
                     self.task = nil
                     self.settingUp = false
+                    if self.airBenchmarkRunning {
+                        self.airBenchmarkRunning = false
+                        if self.airBenchmarkStopped {
+                            self.status = "Air comparison stopped"
+                            return
+                        }
+                    }
                     if self.benchmarking {
                         self.benchmarking = false
                         // The Benchmarks page shows the result, or why there is none.

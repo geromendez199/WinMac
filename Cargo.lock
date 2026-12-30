@@ -1131,6 +1131,7 @@ dependencies = [
  "fs2",
  "tempfile",
  "tracing",
+ "windows-sys",
  "winmac-core",
 ]
 

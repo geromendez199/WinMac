@@ -84,7 +84,7 @@ Once setup finishes, open **Play** and choose how the game should run. One of th
    ```bash
    WINMAC_SET=air-m5-16gb tools/macos/repro-native.sh "/path/to/<title executable>.exe"
    ```
-   Lighting already defaults to the stand-in (`RAYS=0`); set `RAYS=1`, `compute` or `hybrid` explicitly to opt in to ray tracing.
+   Lighting defaults to the stand-in unless `WINMAC_SHADERS_DIR` or `WINMAC_SHADER_REPLACE_DIR` names a folder. Either selects hardware rays when `RAYS` is unset. Set `RAYS=0` to force the stand-in.
    The preset combination has not been benchmarked as a whole on an M5 Air; the 50% render size is grid-tested, but its frame rate and image quality need an on-device run.
 5. **Wait for shader preparation.** On the first native Metal launch, WinMac translates the shader pack before starting the game automatically. This can take several minutes. Subsequent launches reuse the cache. Metal builds pipelines as you play, so new effects can still cause short pauses.
 

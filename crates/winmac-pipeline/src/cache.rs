@@ -7,7 +7,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
-use fs2::FileExt;
 
 use crate::Converter;
 
@@ -46,7 +45,7 @@ pub struct Cache {
     root: PathBuf,
     /// Shared for the cache's lifetime. Offline pruning takes the matching
     /// exclusive lock before walking or deleting entries.
-    _lease: Arc<File>,
+    _lease: Option<Arc<CollectionLock>>,
 }
 
 /// Result of an offline shader-cache prune.
@@ -72,18 +71,26 @@ const LOCK_FILE: &str = ".winmac-pipeline-cache.lock";
 impl Cache {
     /// Opens (creating) a cache at `root`. Refuses locations inside the repo.
     pub fn open(root: impl Into<PathBuf>) -> Result<Self> {
-        let root = root.into();
+        Self::open_with_lock(root.into(), locking_enabled())
+    }
+
+    fn open_with_lock(root: PathBuf, enabled: bool) -> Result<Self> {
         winmac_core::ensure_outside_repo(&root)?;
         std::fs::create_dir_all(&root).with_context(|| format!("creating {}", root.display()))?;
         // Cache roots are versioned children of a collection directory. The
         // parent lock keeps an offline prune from racing any live worker or
         // Metal archive reader that owns this Cache.
-        let lease = open_lock(root.parent().unwrap_or(&root))?;
-        FileExt::lock_shared(&lease)
-            .with_context(|| format!("locking cache lease in {}", root.display()))?;
+        let lease = if enabled {
+            Some(Arc::new(
+                acquire_lock(open_lock(root.parent().unwrap_or(&root))?, false)
+                    .with_context(|| format!("locking cache lease in {}", root.display()))?,
+            ))
+        } else {
+            None
+        };
         Ok(Cache {
             root,
-            _lease: Arc::new(lease),
+            _lease: lease,
         })
     }
 
@@ -93,8 +100,9 @@ impl Cache {
     /// relative to `collection`, for example
     /// `0123456789abcdef/ab/<remaining key bytes>`.
     ///
-    /// The exclusive lock fails while a live [`Cache`] holds the collection
-    /// lease. Entry age uses filesystem access time (maxed with modification
+    /// Pruning requires WINMAC_CACHE_LOCK=1. Only sessions started with this
+    /// switch hold leases. The exclusive lock fails while any lease is live.
+    /// Entry age uses filesystem access time (maxed with modification
     /// time so new entries stay young); filesystems that do not update access
     /// time therefore provide oldest-created-first behavior.
     pub fn prune_collection(
@@ -102,10 +110,19 @@ impl Cache {
         max_bytes: Option<u64>,
         protected: &[String],
     ) -> Result<PruneReport> {
+        Self::prune_with_lock(collection.as_ref(), max_bytes, protected, locking_enabled())
+    }
+
+    fn prune_with_lock(
+        collection: &Path,
+        max_bytes: Option<u64>,
+        protected: &[String],
+        enabled: bool,
+    ) -> Result<PruneReport> {
         let Some(max_bytes) = max_bytes.filter(|&bytes| bytes > 0) else {
             return Ok(PruneReport::default());
         };
-        let collection = collection.as_ref();
+        anyhow::ensure!(enabled, "cache-prune requires WINMAC_CACHE_LOCK=1");
         if !collection.is_dir() {
             return Ok(PruneReport::default());
         }
@@ -114,11 +131,10 @@ impl Cache {
             .map(|entry| {
                 validate_relative_entry(entry)
                     .with_context(|| format!("invalid protected cache entry {entry:?}"))?;
-                Ok(entry.clone())
+                Ok(entry.to_ascii_lowercase())
             })
             .collect::<Result<HashSet<_>>>()?;
-        let lock = open_lock(collection)?;
-        FileExt::try_lock_exclusive(&lock).with_context(|| {
+        let _lock = acquire_lock(open_lock(collection)?, true).with_context(|| {
             format!(
                 "cache in {} is in use; stop WinMac and retry pruning",
                 collection.display()
@@ -181,6 +197,29 @@ impl Cache {
     }
 }
 
+fn locking_enabled() -> bool {
+    std::env::var("WINMAC_CACHE_LOCK").as_deref() == Ok("1")
+}
+
+#[derive(Debug)]
+struct CollectionLock {
+    _file: File,
+}
+
+#[cfg(windows)]
+impl Drop for CollectionLock {
+    fn drop(&mut self) {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::UnlockFileEx;
+
+        // SAFETY: the handle is still open and the range matches LockFileEx.
+        unsafe {
+            let mut offset = std::mem::zeroed();
+            UnlockFileEx(self._file.as_raw_handle(), 0, 1, 0, &mut offset);
+        }
+    }
+}
+
 fn open_lock(dir: &Path) -> Result<File> {
     std::fs::create_dir_all(dir)
         .with_context(|| format!("creating cache lock folder {}", dir.display()))?;
@@ -191,6 +230,39 @@ fn open_lock(dir: &Path) -> Result<File> {
         .truncate(false)
         .open(dir.join(LOCK_FILE))
         .with_context(|| format!("opening cache lock in {}", dir.display()))
+}
+
+fn acquire_lock(file: File, exclusive: bool) -> Result<CollectionLock> {
+    #[cfg(unix)]
+    if exclusive {
+        fs2::FileExt::try_lock_exclusive(&file)?;
+    } else {
+        fs2::FileExt::lock_shared(&file)?;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx,
+        };
+
+        let flags = if exclusive {
+            LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY
+        } else {
+            0
+        };
+        // SAFETY: the synchronous handle and zero-offset OVERLAPPED live through the call.
+        let ok = unsafe {
+            let mut offset = std::mem::zeroed();
+            LockFileEx(file.as_raw_handle(), flags, 0, 1, 0, &mut offset)
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    anyhow::bail!("cache locking is unsupported on this platform");
+    Ok(CollectionLock { _file: file })
 }
 
 fn valid_hex_part(value: &str, len: usize) -> bool {
@@ -239,7 +311,7 @@ fn collect_entries(collection: &Path) -> Result<Vec<Entry>> {
                 let accessed = metadata.accessed().unwrap_or(UNIX_EPOCH);
                 entries.push(Entry {
                     path: item.path(),
-                    relative: format!("{build_name}/{shard_name}/{name}"),
+                    relative: format!("{build_name}/{shard_name}/{name}").to_ascii_lowercase(),
                     bytes: metadata.len(),
                     last_use: accessed.max(modified),
                 });
@@ -725,15 +797,16 @@ mod tests {
     }
 
     #[test]
-    fn collection_prune_respects_protected_entry_paths() {
+    fn collection_prune_respects_uppercase_protected_paths() {
         let dir = tempfile::tempdir().unwrap();
         let collection = dir.path().join("shaders");
-        let protected = entry(&collection, &format!("{:064x}", 1), 4, 1);
+        let protected = entry(&collection, &"ab".repeat(32), 4, 1);
         let ordinary = entry(&collection, &format!("{:064x}", 2), 4, 2);
-        let report = Cache::prune_collection(
+        let report = Cache::prune_with_lock(
             &collection,
             Some(4),
-            std::slice::from_ref(&protected.relative),
+            &[protected.relative.to_ascii_uppercase()],
+            true,
         )
         .unwrap();
         assert_eq!(report.examined, 2);
@@ -742,6 +815,17 @@ mod tests {
         assert_eq!(report.protected, 1);
         assert!(protected.path.exists());
         assert!(!ordinary.path.exists());
+    }
+
+    #[test]
+    fn disabled_locking_skips_parent_and_refuses_pruning() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("0123456789abcdef");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(dir.path().join(LOCK_FILE)).unwrap();
+        Cache::open_with_lock(root, false).unwrap();
+        let err = Cache::prune_with_lock(dir.path(), Some(1), &[], false).unwrap_err();
+        assert!(err.to_string().contains("WINMAC_CACHE_LOCK=1"));
     }
 
     #[test]
@@ -766,11 +850,11 @@ mod tests {
     fn prune_refuses_while_a_cache_handle_is_live() {
         let dir = tempfile::tempdir().unwrap();
         let collection = dir.path().join("shaders");
-        let cache = Cache::open(collection.join("0123456789abcdef")).unwrap();
-        let error = Cache::prune_collection(&collection, Some(1), &[]).unwrap_err();
+        let cache = Cache::open_with_lock(collection.join("0123456789abcdef"), true).unwrap();
+        let error = Cache::prune_with_lock(&collection, Some(1), &[], true).unwrap_err();
         assert!(format!("{error:#}").contains("is in use"));
         drop(cache);
-        Cache::prune_collection(&collection, Some(1), &[]).unwrap();
+        Cache::prune_with_lock(&collection, Some(1), &[], true).unwrap();
     }
 
     #[test]
@@ -778,6 +862,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let collection = dir.path().join("shaders");
         std::fs::create_dir_all(&collection).unwrap();
-        assert!(Cache::prune_collection(&collection, Some(1), &["../outside".into()]).is_err());
+        assert!(
+            Cache::prune_with_lock(&collection, Some(1), &["../outside".into()], true).is_err()
+        );
     }
 }

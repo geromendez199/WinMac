@@ -39,6 +39,8 @@ WinMac for Apple Silicon • First launch
    ~/Library/Application Support/WinMac and an explicit WINMAC_SET from
    Terminal keeps priority. Quick actions can prewarm shaders, prune old
    shader cache entries, open Saves/logs/cache, or run the Air M5 comparison.
+   Close all sessions before pruning. The button enables WINMAC_CACHE_LOCK=1
+   for pruning. Only sessions started with that switch can block it.
    Low cache volume space warns below 16 GB by default; set
    WINMAC_CACHE_WARN_FREE_GB to change the threshold. The comparison takes
    about 62 minutes; plug in the Mac and let it cool between runs. That

@@ -657,6 +657,8 @@ struct Settings: Codable {
             result["RAYS"] = "1"
             result.removeValue(forKey: "RAYS_PLUS")
         }
+        result["WINMAC_SET"] = Self.resolvedSet(saved: result["WINMAC_SET"] ?? values["WINMAC_SET"],
+                                                environment: ProcessInfo.processInfo.environment["WINMAC_SET"])
         return result
     }
 
@@ -759,11 +761,6 @@ struct Settings: Codable {
         var base = Self.baseEnvironment
         for key in ignoredOverrides { base.removeValue(forKey: key) }
         var launch = base.merging(environment) { _, new in new }
-        // A caller's explicit environment value is the highest-priority profile choice.
-        if let profile = Self.resolvedSet(saved: environment["WINMAC_SET"],
-                                          environment: ProcessInfo.processInfo.environment["WINMAC_SET"]) {
-            launch["WINMAC_SET"] = profile
-        }
         if let mode = prewarmMode {
             launch["WINMAC_PREWARM"] = mode
         } else if prepareRecent {

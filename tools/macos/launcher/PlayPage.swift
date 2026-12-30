@@ -156,7 +156,7 @@ struct PlayPage: View {
                     .disabled(s.running || s.needsSetup || s.settings.exe.isEmpty)
                 Button { s.pruneCache(); if s.running { open(.log) } } label: { Label("Prune cache", systemImage: "externaldrive.badge.minus") }
                     .disabled(s.running || s.needsSetup)
-                    .help("Keep the newest translated shader entries up to 8 GiB; refuses while a game uses the cache.")
+                    .help("Close all games first. Prune to 8 GiB. Only sessions with WINMAC_CACHE_LOCK=1 can block pruning.")
                 Menu {
                     Button("Saves") { s.openUsefulFolder("saves") }
                     Button("Logs") { s.openUsefulFolder("logs") }
@@ -172,10 +172,6 @@ struct PlayPage: View {
             Text(s.setIsEnvironmentLocked ? "The launcher uses the WINMAC_SET value supplied by the environment." : "The selected profile is saved in ~/Library/Application Support/WinMac/launcher-profile.")
                 .font(.caption).foregroundStyle(.secondary)
         }
-        .alert("Low free space", isPresented: Binding(get: { s.preflightWarning != nil }, set: { if !$0 && s.preflightWarning != nil { s.cancelPreflightWarning() } })) {
-            Button("Cancel", role: .cancel) { s.cancelPreflightWarning() }
-            Button("Continue") { s.continueAfterSpaceWarning() }
-        } message: { Text(s.preflightWarning ?? "") }
         .confirmationDialog("Run the Air M5 comparison?", isPresented: $confirmAirBenchmark, titleVisibility: .visible) {
             Button("Start 62-minute benchmark") { s.runAirBenchmark(); if s.running { open(.log) } }
             Button("Cancel", role: .cancel) {}

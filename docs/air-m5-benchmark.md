@@ -3,6 +3,8 @@
 Run this on a real 16 GB M5 MacBook Air after setup, with the title's own
 executable and the same save, route, camera, output size and room temperature
 for all four runs. Keep the Mac plugged in and close other GPU-heavy apps.
+Reset Render quality (`WINMAC_UPSCALER_MODE`) and Full detail sun shadows
+(`WINMAC_FULL_SUN_SHADOWS`) in the launcher and unset both variables in Terminal.
 The default is 930 seconds per run so each run reaches the 15-minute sample.
 
 ```sh
@@ -60,19 +62,20 @@ problem.
 
 ## Offline shader-cache pruning
 
-The new command runs outside shader lookups and refuses to proceed while a
-WinMac process still holds the shared cache lease. The cap is for translated
+Close all WinMac sessions first. Locking is off by default. Start each session
+with `WINMAC_CACHE_LOCK=1` so it holds a shared lease that blocks pruning.
+The prune command requires the switch and cannot detect unlocked sessions. The cap is for translated
 shader entries only; Metal binary archives are not touched.
 
 ```sh
-tools/macos/winmac.sh cache-prune --max-gib 8
+WINMAC_CACHE_LOCK=1 tools/macos/winmac.sh cache-prune --max-gib 8
 ```
 
 Pass `--max-gib 0` to disable it. Protect a specific entry with a slash-
 separated path relative to the shader cache root:
 
 ```sh
-tools/macos/winmac.sh cache-prune --max-gib 8 \
+WINMAC_CACHE_LOCK=1 tools/macos/winmac.sh cache-prune --max-gib 8 \
   --protect 0123456789abcdef/ab/<remaining-62-hex-key>
 ```
 
